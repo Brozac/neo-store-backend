@@ -408,14 +408,21 @@ app.post('/api/supplier-webhook', express.raw({ type: 'application/json' }), asy
     (async () => {
       try {
         // 🩹 M#33 FIX: fallback لـ Stripe API الجديد:
-        const customerName = session.customer_details?.name || 'Guest Customer';
+        // ✋ audit 2026-12-11 — أولوية الشحن: collected_information.shipping_details
+        //    (العنوان اللي كتبو الزبون للشحن) قبل customer_details (فوترة/محفظة).
+        //    مع Apple/Google Pay customer_details.address كيكون عنوان الفوترة ديال
+        //    المحفظة — الأولوية القديمة كانت كتصيفط للفوترة بدل الشحن!
+        const customerName = session.collected_information?.shipping_details?.name
+                           || session.customer_details?.name || 'Guest Customer';
         const customerEmail = normalizeEmail(session.customer_details?.email);   // 🩹 FIX#8
-        const customerPhone = session.customer_details?.phone
-                           || session.collected_information?.shipping_details?.phone
+        const customerPhone = session.collected_information?.shipping_details?.phone
                            || session.collected_information?.phone_number
+                           || session.customer_details?.phone
                            || '';
-        const addr = session.customer_details?.address
-                  || session.collected_information?.shipping_details?.address
+        const addr = session.collected_information?.shipping_details?.address
+                  || session.shipping_details?.address            // ← API قديم (<2025-03-31)
+                  || session.shipping?.address                     // ← أقدم API
+                  || session.customer_details?.address
                   || null;
         const shippingAddress = addr ? JSON.stringify(addr) : JSON.stringify({ line1: 'Online Store Purchase', country: 'US' });
         const totalAmount = session.amount_total / 100;
@@ -2476,7 +2483,7 @@ app.put('/api/admin/retry-fulfillment/:id', async (req, res) => {
 
     let parsedAddress = {};
     try { parsedAddress = JSON.parse(order.shipping_address); }
-    catch (e) { try { Sentry.captureException(e); } catch (__laclarcGuard) {} parsedAddress = { line1: order.shipping_address, country: 'US' }; }
+    catch (e) { try { Sentry.captureException(e); } catch (__laclarcGuard) {} parsedAddress = { line1: String(order.shipping_address || ''), country: '' }; }
 
     res.json({ message: 'Retry launched — شوف اللوج' });
     (async () => {
@@ -3597,14 +3604,18 @@ app.post('/api/payment/verify-session', async (req, res) => {
     }
 
 // 🩹 M#33 FIX: fallback لـ Stripe API الجديد (collected_information):
-    const customerName = session.customer_details?.name || 'Valued Customer';
+    // ✋ audit 2026-12-11 — أولوية الشحن (نفس منطق الـ webhook): shipping_details أولى
+    const customerName = session.collected_information?.shipping_details?.name
+                       || session.customer_details?.name || 'Valued Customer';
     const customerEmail = normalizeEmail(session.customer_details?.email || '');   // 🩹 FIX#8
-    const customerPhone = session.customer_details?.phone
-                       || session.collected_information?.shipping_details?.phone
+    const customerPhone = session.collected_information?.shipping_details?.phone
                        || session.collected_information?.phone_number
+                       || session.customer_details?.phone
                        || '';
-    const addr = session.customer_details?.address
-              || session.collected_information?.shipping_details?.address
+    const addr = session.collected_information?.shipping_details?.address
+              || session.shipping_details?.address            // ← API قديم (<2025-03-31)
+              || session.shipping?.address                     // ← أقدم API
+              || session.customer_details?.address
               || null;
     const shippingAddress = addr
       ? JSON.stringify(addr)
@@ -4252,7 +4263,8 @@ async function runExchangeFulfillment(orderId, ord, chosen) {
     );
     const customerDetails = {
       email: ord.customer_email, phone: ord.customer_phone,
-      address: (() => { try { return JSON.parse(ord.shipping_address); } catch { return { line1: 'N/A', country: 'DZ' }; } })(),
+      // ✋ audit — بلا DZ مصطنعة: parse فاشل = بيانات ناقصة → بوابة cjService كتوقف
+      address: (() => { try { return JSON.parse(ord.shipping_address); } catch { return { line1: String(ord.shipping_address || ''), country: '' }; } })(),
     };
     // بلا skipZeroTouch عمداً: فشل البديل يشعل cascade من جديد (S1 → S2)
     const result = await fulfillCJOrder(orderId, ord.customer_name, customerDetails, itemsRes.rows);
@@ -4912,10 +4924,11 @@ cron.schedule('0 * * * *', async () => {
 
           let parsedAddress = {};
           try { parsedAddress = JSON.parse(fullOrder.shipping_address); }
-          catch (e) { try { Sentry.captureException(e); } catch (__laclarcGuard) {} parsedAddress = { line1: fullOrder.shipping_address, country: 'US' }; }
+          catch (e) { try { Sentry.captureException(e); } catch (__laclarcGuard) {} parsedAddress = { line1: String(fullOrder.shipping_address || ''), country: '' };
+          }
           const customerDetails = {
             address: parsedAddress,
-            phone: fullOrder.customer_phone || '0000000000',
+            phone: fullOrder.customer_phone || '',   // ✋ audit — بلا تيليفون مفبرك؛ بوابة cjService كتوقف البيانات الناقصة
             email: fullOrder.customer_email || '',
             name: fullOrder.customer_name,
           };

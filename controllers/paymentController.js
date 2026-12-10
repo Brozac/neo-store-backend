@@ -221,6 +221,23 @@ function getOptionalUser(req) {
 // 2. Crypto (NowPayments) Checkout & IPN
 // 🆕 v2 — بيانات الزبون تُجمع قبل الفاتورة → fulfillment آلي حقيقي
 // ==========================================
+
+// ✋ audit 2026-12-11 — v3: قائمة الدول المدعومة للفورم (من shipping_matrix —
+//    نفس القائمة ديال Stripe) · عامة · كاش 10 دقايق · fail-closed بـ [] مع علم
+router.get('/crypto/countries', async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT country_code, country_name FROM shipping_matrix
+       WHERE is_supported = true ORDER BY country_name ASC`
+    );
+    res.set('Cache-Control', 'public, max-age=600');
+    res.json({ countries: rows.map(r => ({ code: r.country_code, name: r.country_name })) });
+  } catch (err) {
+    console.error('[Crypto] countries fetch failed:', err.message);
+    res.json({ countries: [], degraded: true });
+  }
+});
+
 router.post('/crypto', checkoutLimiter, async (req, res) => {
   // 🩹 FIX — 503 gate: المفتاح غائب = رفض نظيف فوري
   if (!process.env.NOWPAYMENTS_API_KEY) {
@@ -232,6 +249,10 @@ router.post('/crypto', checkoutLimiter, async (req, res) => {
     const { items: clientItems, couponCode,
             customerName, customerPhone, customerEmail,
             customerAddress, customerCity, customerState, customerZip } = req.body;
+    // ✋ audit 2026-12-11 — v3: البلد حقل رسمي (ISO-2 من قائمة shipping_matrix) —
+    //    كان كيتخمّن من نص الـ state ('alger'→DZ) وغيرها 'ZZ' → كاع الطلبات الدولية
+    //    ديال الكريبتو كانت كتسقط فـ country_unsupported. دابا صريح ومتحقق.
+    const customerCountry = String(req.body.customerCountry || req.body.country || '').trim().toUpperCase().slice(0, 2);
     const utm = extractUtm(req.body);
     const optionalUser = getOptionalUser(req);
 
@@ -240,6 +261,33 @@ router.post('/crypto', checkoutLimiter, async (req, res) => {
     const hasCustomerDetails = Boolean(customerEmail && customerAddress);
     if (customerEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(customerEmail)) {
       return res.status(400).json({ error: 'Invalid email address.' });
+    }
+    // ✋ v3 — البيانات كاملة إجبارية مع v2 form (التيليفون إجباري: الكاريير كيعيّط)
+    if (hasCustomerDetails) {
+      const v3Missing = [];
+      if (!customerCountry) v3Missing.push('country');
+      if (!String(customerPhone || '').trim()) v3Missing.push('phone');
+      if (!String(customerCity || '').trim()) v3Missing.push('city');
+      if (v3Missing.length) {
+        return res.status(400).json({ error: `Missing required fields: ${v3Missing.join(', ')}.` });
+      }
+      if (customerCountry && !/^[A-Z]{2}$/.test(customerCountry)) {
+        return res.status(400).json({ error: 'Invalid country code.' });
+      }
+      // ✋ v3 — تحقق البلد ضد shipping_matrix (نفس قائمة Stripe) — fail-open إلا كان الجدول خاوي
+      if (customerCountry) {
+        try {
+          const { rows: supported } = await pool.query(
+            'SELECT 1 FROM shipping_matrix WHERE country_code = $1 AND is_supported = true LIMIT 1',
+            [customerCountry]
+          );
+          if (supported.length === 0) {
+            return res.status(400).json({ error: 'We do not ship to your country yet — contact support if you think this is a mistake.' });
+          }
+        } catch (smErr) {
+          console.warn('[Crypto] shipping_matrix check skipped:', smErr.message); // fail-open
+        }
+      }
     }
 
     const { secureItems, serverTotal } = await prepareSecureItems(pool, clientItems);
@@ -252,7 +300,8 @@ router.post('/crypto', checkoutLimiter, async (req, res) => {
           city: String(customerCity || '').trim().slice(0, 100),
           state: String(customerState || '').trim().slice(0, 100),
           postal_code: String(customerZip || '').trim().slice(0, 20),
-          country: String(customerState && /alger|dz/i.test(customerState) ? 'DZ' : '').trim() || 'ZZ'
+          // ✋ v3 — البلد الرسمي من الفورم (ISO-2) — لا تخمين من النص، لا 'ZZ'
+          country: customerCountry || ''
         })
       : 'Pending';
 
@@ -387,13 +436,14 @@ router.post('/crypto/callback', async (req, res) => {
 
             const customerDetails = {
               address: {
-                line1: parsedAddr.line1 || updatedOrder.shipping_address || 'N/A',
-                city: parsedAddr.city || updatedOrder.customer_city || 'N/A',
-                state: parsedAddr.state || 'N/A',
-                postal_code: parsedAddr.postal_code || '00000',
-                country: parsedAddr.country || 'US'
+                // ✋ audit — بلا 'N/A'/'US'/تيليفون مفبرك: الناقص كيتوقف فبوابة cjService
+                line1: parsedAddr.line1 || updatedOrder.shipping_address || '',
+                city: parsedAddr.city || updatedOrder.customer_city || '',
+                state: parsedAddr.state || '',
+                postal_code: parsedAddr.postal_code || '',
+                country: parsedAddr.country || ''
               },
-              phone: updatedOrder.customer_phone || '0000000000'
+              phone: updatedOrder.customer_phone || ''
             };
 
             const cjResponse = await fulfillCJOrder(orderId, updatedOrder.customer_name, customerDetails, items);
@@ -515,13 +565,14 @@ router.post('/crypto/verify', checkoutLimiter, async (req, res) => {
 
             const customerDetails = {
               address: {
-                line1: parsedAddr.line1 || order.shipping_address || 'Online Purchase',
-                city: parsedAddr.city || order.customer_city || 'N/A',
-                state: parsedAddr.state || 'N/A',
-                postal_code: parsedAddr.postal_code || '00000',
-                country: parsedAddr.country || 'US'
+                // ✋ audit — بلا 'Online Purchase'/'N/A'/'US'/'1234567890': الناقص كيتوقف فالبوابة
+                line1: parsedAddr.line1 || order.shipping_address || '',
+                city: parsedAddr.city || order.customer_city || '',
+                state: parsedAddr.state || '',
+                postal_code: parsedAddr.postal_code || '',
+                country: parsedAddr.country || ''
               },
-              phone: order.customer_phone || '1234567890'
+              phone: order.customer_phone || ''
             };
 
             const cjResponse = await fulfillCJOrder(order.id, order.customer_name, customerDetails, items);
@@ -577,7 +628,9 @@ router.post('/manual', checkoutLimiter, upload.single('receipt'), async (req, re
     const couponCode = req.body.couponCode || null;
     const utm = extractUtm(req.body);
     const receiptUrl = req.file.path;
-    const fullShippingAddress = customerAddress || JSON.stringify({ line1: 'N/A', city: 'Algeria', state: 'N/A', postal_code: '00000', country: 'DZ' });
+    // ✋ audit — بلا N/A/Algeria مصطنعة: الفورم ديال بريدي موب دائماً كيصيفط العنوان؛
+    //    إلا غاب (عميل قديم) = 'Pending' → بوابة العنوان فالووركر كتوقفو بوضوح
+    const fullShippingAddress = customerAddress || 'Pending';
 
     const optionalUser = getOptionalUser(req);
 

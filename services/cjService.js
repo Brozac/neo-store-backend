@@ -845,6 +845,24 @@ async function fulfillCJOrderImpl(orderId, customerName, customerDetails, items,
 
     const safeEmail = (customerDetails?.email || '').trim() || 'orders@laclarc.com';
 
+    // ✋ audit 2026-12-11 — بوابة بيانات الزبون: CJ كيشحن لعنوان حقيقي والكاريير
+    //    كيعيّط لتيليفون حقيقي. ما كنفبركوش 'Main Street 1'/'City'/'1234567890' —
+    //    البيانات الناقصة = HALT مرئي (manual + تنبيه الأدمن) بدل شحن غالط
+    //    ولا فشل تيليصين مضمون. الطلبات السليمة ما كيتأثرش (Stripe كيجمع كلشي).
+    const gateMissing = [];
+    const gateLine1 = (addr.line1 || '').trim();
+    const gateCity = (addr.city || '').trim();
+    const gateCountry = (addr.country || '').trim();
+    const gatePhone = (customerDetails?.phone || '').trim();
+    if (!gateLine1 || /^n\/?a$/i.test(gateLine1) || gateLine1.toLowerCase() === 'pending') gateMissing.push('address_line1');
+    if (!gateCity) gateMissing.push('city');
+    if (!gateCountry) gateMissing.push('country');
+    if (!gatePhone) gateMissing.push('phone');
+    if (gateMissing.length) {
+      await haltOrderManual(orderId, { reason: 'customer_data_missing', missing: gateMissing }, 'Shipping data incomplete — refusing to fabricate placeholders for CJ');
+      return { success: false, halted: true, reason: 'CUSTOMER_DATA_MISSING', detail: { missing: gateMissing } };
+    }
+
     // ═══ CAPI Purchase — Fire-and-Forget (Tenet #3) ═══
     // 🛡️ مرة واحدة لكل طلب لكل عملية — S1/retries كانت تبعث Purchase جديد في كل محاولة (20+ لـ #77)
     (async () => {
@@ -1019,19 +1037,20 @@ async function fulfillCJOrderImpl(orderId, customerName, customerDetails, items,
     let halted = null; // { reason, ... } — توقف لا تحله إعادة المحاولة → manual + alert (ماشي S1/S2/refund)
     let logisticsMissCount = 0;   // 🩹 M#28 — عدّاد الشحن المرفوض (شحن مرفوض ×3 = منتج محظور)
 
-    let safeLine1 = (addr.line1 || 'Main Street 1').trim();
-    if (!/\d/.test(safeLine1)) safeLine1 += ' 1';
+    // ✋ audit — القيم من البيانات الحية فقط (البوابة الفوقية كتوقف الناقص):
+    //    ما كنفبركوش 'Main Street 1'/'State'/'City'/'10001'/'1234567890'
+    let safeLine1 = (addr.line1 || '').trim();
 
     const basePayload = {
       shippingCustomerName: safeCustomerName,
-      shippingCountry: addr.country || 'United States',
-      shippingCountryCode: addr.country || 'US',
-      shippingProvince: addr.state || addr.city || 'State',
-      shippingCity: addr.city || 'City',
+      shippingCountry: addr.country || '',
+      shippingCountryCode: addr.country || '',
+      shippingProvince: addr.state || addr.city || '',
+      shippingCity: addr.city || '',
       shippingAddress: safeLine1,
       shippingAddress2: addr.line2 || '',
-      shippingZip: addr.postal_code || '10001',
-      shippingPhone: customerDetails?.phone || '1234567890',
+      shippingZip: addr.postal_code || '00000',
+      shippingPhone: customerDetails?.phone || '',
       email: safeEmail,
       platform: 'others',
       fromCountryCode: 'CN',
@@ -1108,12 +1127,12 @@ async function fulfillCJOrderImpl(orderId, customerName, customerDetails, items,
           axios.post(`${CJ_API}/shopping/order/createOrderV2`,
             {
               orderNumber: orderNumberSeed,
-              shippingZip: addr.postal_code || '10001',
-              shippingCountry: addr.country || 'United States',
-              shippingCountryCode: addr.country || 'US',
-              shippingProvince: addr.state || addr.city || 'State',
-              shippingCity: addr.city || 'City',
-              shippingPhone: customerDetails?.phone || '1234567890',
+              shippingZip: addr.postal_code || '00000',
+              shippingCountry: addr.country || '',
+              shippingCountryCode: addr.country || '',
+              shippingProvince: addr.state || addr.city || '',
+              shippingCity: addr.city || '',
+              shippingPhone: customerDetails?.phone || '',   // ✋ audit — البوابة الفوقية كتضمن التيليفون
               shippingCustomerName: safeCustomerName,
               shippingAddress: safeLine1,
               shippingAddress2: addr.line2 || '',
